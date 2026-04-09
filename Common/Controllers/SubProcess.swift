@@ -56,6 +56,14 @@ class SubProcess {
 
 	private static let loginHelper: String = Bundle.main.path(forAuxiliaryExecutable: "NewTermLoginHelper")!
 
+	private static let usesDirectRootHelper: Bool = {
+		#if targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+		false
+		#else
+		true
+		#endif
+	}()
+
 	private static let loginIsShell: Bool = {
 		#if targetEnvironment(simulator)
 		true
@@ -71,6 +79,10 @@ class SubProcess {
 		#elseif targetEnvironment(macCatalyst)
 		return "/usr/bin/login"
 		#else
+		if usesDirectRootHelper {
+			return loginHelper
+		}
+
 		// TODO: Temporary workaround for XinaA15
 		if loginIsShell {
 			return "/var/jb/bin/zsh"
@@ -83,7 +95,17 @@ class SubProcess {
 	private static var loginArgv: [String] {
 		#if targetEnvironment(simulator)
 		return ["zsh", "--login", "-i"]
+		#elseif targetEnvironment(macCatalyst)
+		// Interestingly, despite what login(1) seems to imply, it still seems we need to manually
+		// handle passing the -q (force hush login) flag. iTerm2 does this, so I guess it’s fine?
+		let hushLoginURL = URL(fileURLWithPath: homeDirectory)/".hushlogin"
+		let hushLogin = (try? hushLoginURL.checkResourceIsReachable()) == true
+		return ["login", "-fp\(hushLogin ? "q" : "")", defaultUserName, loginHelper]
 		#else
+		if usesDirectRootHelper {
+			return ["-NewTermLoginHelper"]
+		}
+
 		// TODO: Temporary workaround for XinaA15
 		if loginIsShell {
 			return ["zsh", "--login", "-i"]
@@ -93,7 +115,15 @@ class SubProcess {
 		// handle passing the -q (force hush login) flag. iTerm2 does this, so I guess it’s fine?
 		let hushLoginURL = URL(fileURLWithPath: homeDirectory)/".hushlogin"
 		let hushLogin = (try? hushLoginURL.checkResourceIsReachable()) == true
-		return ["login", "-fp\(hushLogin ? "q" : "")", NSUserName(), loginHelper]
+		return ["login", "-fp\(hushLogin ? "q" : "")", defaultUserName, loginHelper]
+		#endif
+	}
+
+	private static var defaultUserName: String {
+		#if targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+		return NSUserName()
+		#else
+		return "root"
 		#endif
 	}
 
@@ -104,17 +134,37 @@ class SubProcess {
 		"LC_TERMINAL=NewTerm"
 	]
 
-	private static var userPasswd: passwd? {
+	private static func passwdForCurrentUser() -> passwd? {
 		let length = sysconf(_SC_GETPW_R_SIZE_MAX)
 		let buffer = malloc(length)
 		defer { buffer?.deallocate() }
 
 		var pwd = passwd()
-		var result: UnsafeMutablePointer<passwd>? = UnsafeMutablePointer<passwd>.allocate(capacity: 1)
+		var result: UnsafeMutablePointer<passwd>?
 		guard ie_getpwuid_r(getuid(), &pwd, buffer, length, &result) == 0 else {
 			return nil
 		}
 		return pwd
+	}
+
+	private static func passwdForUser(named username: String) -> passwd? {
+		let length = sysconf(_SC_GETPW_R_SIZE_MAX)
+		let buffer = malloc(length)
+		defer { buffer?.deallocate() }
+
+		var pwd = passwd()
+		var result: UnsafeMutablePointer<passwd>?
+		let status = username.withCString { usernamePtr in
+			ie_getpwnam_r(usernamePtr, &pwd, buffer, length, &result)
+		}
+		guard status == 0, result != nil else {
+			return nil
+		}
+		return pwd
+	}
+
+	private static var userPasswd: passwd? {
+		passwdForUser(named: defaultUserName) ?? passwdForCurrentUser()
 	}
 
 	private static var shell: String {
@@ -173,7 +223,9 @@ class SubProcess {
 		// TODO: At some point, come up with some way to keep track of working directory changes.
 		// When opening a new tab, we can switch straight to the previous tab’s working directory.
 		let argv: [UnsafeMutablePointer<CChar>?]
-		if Self.loginIsShell {
+		if Self.usesDirectRootHelper {
+			argv = (Self.loginArgv + [initialDirectory ?? Self.homeDirectory, Self.shell]).cStringArray
+		} else if Self.loginIsShell {
 			argv = Self.loginArgv.cStringArray
 			chdir(initialDirectory ?? Self.homeDirectory)
 		} else {
